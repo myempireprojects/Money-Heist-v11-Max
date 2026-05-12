@@ -401,21 +401,10 @@ function hgePrecisionGate({cs, dir, entry, atr, mktState}){
   const avgRange=prevArr.reduce((s,c)=>s+c.range,0)/Math.max(prevArr.length,1);
   if(avgRange>0 && last.range>avgRange*3.0) return {allow:false, reason:"blown_candle"};
 
-  // Gate 2: Pullback zone — REMOVED for TRENDING markets
-  // Breakouts, SMC, ORB, and momentum continuation all fire at range extremes (top/bottom 30%).
-  // Restricting to middle 40% of range kills the highest-conviction trend setups.
-  // Only apply a very wide zone check in RANGING markets to avoid chasing extremes.
-  if(mktState==="RANGING"){
-    const window=cs.slice(-20);
-    const recHigh=Math.max(...window.map(c=>c.high));
-    const recLow =Math.min(...window.map(c=>c.low));
-    const range=recHigh-recLow;
-    if(range>atr*1.0){
-      const pos=(entry-recLow)/range;
-      // In ranging: only skip if price is within 10% of absolute extreme (fading into wall)
-      if(pos<0.10 || pos>0.90) return {allow:false, reason:"outside_zone"};
-    }
-  }
+  // Gate 2: Zone filter — REMOVED
+  // Breakouts at range extremes are the BEST setups (range breaks, sweeps, springs).
+  // Blocking pos<0.10 or pos>0.90 kills exactly these high-probability entries.
+  // Strategies already handle zone logic (s_KillZone, s_SMC, s_Wyckoff, s_TurtleSoup).
 
   // Gate 3: Direction rejection — DISABLED
   // Was blocking: pullback entries, pin-bar bounces, CHoCH, sweeps, inside-bar breakouts.
@@ -710,9 +699,10 @@ function hgeFilter({atrNow, atrAvg, voteStrength, mktState, balance, equityPeak,
   // Vote consensus gate: 30% minimum (was 35% — blocked valid 2-family setups)
   if(voteStrength<0.30) return{allow:false,riskMult:0,pyramidOk:false,regime,killMode:"BASE",gateReason:"weak_consensus"};
 
-  // 3. RANGING extra filter — lowered from 75% to 55%
-  // 75% was blocking virtually everything in range. 55% still requires clear majority.
-  if(mktState==="RANGING"&&voteStrength<0.55) return{allow:false,riskMult:0,pyramidOk:false,regime,killMode:"BASE",gateReason:"ranging_weak"};
+  // 3. RANGING filter — removed
+  // detectMarketState now only labels truly flat markets as RANGING (ratio<0.15).
+  // Even in a range, valid setups exist at the extremes — don't block them.
+  // The base 30% vote gate (above) is sufficient.
 
   // 4. HGEv5 Precision Gate (blown candle, ranging zone, relaxed rejection)
   if(cs&&dir&&entry&&atr){
@@ -744,7 +734,7 @@ function hgeFilter({atrNow, atrAvg, voteStrength, mktState, balance, equityPeak,
 
   let stateMult=1.0;
   if(regime==="expansion") stateMult=1.30;
-  if(mktState==="RANGING")  stateMult=0.75;
+  if(mktState==="RANGING")  stateMult=0.90; // mild 10% reduction — range setups are still valid
 
   const killMult = killMode==="KILL_MAX"?1.60 : killMode==="KILL"?1.30 : 1.0;
   const riskMult=Math.min(eqMult*stateMult*killMult, 3.5);
@@ -1470,17 +1460,30 @@ function getActiveNewsTrade(newsArr){
 // detectMarketState — returns "TRENDING", "RANGING", or "NORMAL"
 function detectMarketState(cs){
   try{
-    if(!cs||cs.length<30)return"NORMAL";
-    const s=cs.slice(-30);
+    if(!cs||cs.length<20)return"NORMAL";
     const atr=calcATR(cs);
-    // Directional move: compare first and last close
+
+    // ── RECENT MOMENTUM CHECK (last 5 candles) ────────────────────
+    // If price is moving strongly RIGHT NOW, call it TRENDING immediately.
+    // This catches breakouts that the 30-bar window misses.
+    const recent=cs.slice(-5);
+    const recentMove=Math.abs(recent[recent.length-1].close-recent[0].close);
+    if(recentMove > atr*1.5) return"TRENDING"; // strong 5-bar momentum = trending
+
+    // ── MEDIUM-TERM TREND (last 20 candles) ───────────────────────
+    const s=cs.slice(-20);
     const move=Math.abs(s[s.length-1].close-s[0].close);
-    const range=Math.max(...s.map(x=>x.high))-Math.min(...s.map(x=>x.low));
-    if(range<0.01)return"NORMAL";
+    const hi=Math.max(...s.map(x=>x.high));
+    const lo=Math.min(...s.map(x=>x.low));
+    const range=hi-lo;
+    if(range<0.01||range<atr*0.5)return"NORMAL"; // too compressed to classify
+
     const trendRatio=move/range;
-    if(trendRatio>0.60)return"TRENDING"; // price moved >60% of its range directionally
-    if(trendRatio<0.25)return"RANGING";  // price oscillated, net move <25% of range
-    return"NORMAL";
+    // Raise TRENDING threshold to 50% (was 60%)
+    // Lower RANGING threshold to 15% (was 25%) — only truly flat = RANGING
+    if(trendRatio>0.50)return"TRENDING";
+    if(trendRatio<0.15)return"RANGING";
+    return"NORMAL"; // ambiguous = NORMAL (allows trades, no extra gate)
   }catch(_){return"NORMAL";}
 }
 
@@ -2482,10 +2485,13 @@ function SpreadPill({spread,inst}){
   //  wide = 0.60–1.50  (session transition / off-hours)
   //  bad  = 1.50–2.00  (session open spike — trade with caution)
   //  skip = >2.00      (data error or extreme event)
-  const ok=spread<=0.60;
-  const wide=spread>0.60&&spread<=1.50;
-  const bad=spread>1.50&&spread<=2.00;
-  const skip=spread>2.00;
+  // Pre-London (06:00-08:00 GMT): spread 0.50-1.00 is completely normal
+  // London open spike (08:00-08:15): 1.00-2.00 expected
+  // Active sessions: 0.15-0.50 tight
+  const ok=spread<=1.00;      // normal — includes pre-London and off-hours
+  const wide=spread>1.00&&spread<=1.60;  // elevated but tradeable
+  const bad=spread>1.60&&spread<=2.00;   // high — session-open spike
+  const skip=spread>2.00;     // impossible on Exness Zero (data error)
   const col=skip?RED:bad?"#f97316":wide?GOLD:GREEN;
   const lbl=skip?"SKIP":bad?"HIGH":wide?"WIDE":"SPD";
   return(
@@ -3200,10 +3206,16 @@ function App(){
     if(dayLossHit){setPhase("STANDBY");setStatus("🛑 Daily loss limit — standing down");return;}
     if(isNewsBlackout(rNews.current,candle.ts)){setPhase("STANDBY");setStatus("📰 News blackout");return;}
     // Tighter spread gate: normal=1.20, recovery=0.80 (avoid expensive entries when in debt)
-    // Spread gate: allow up to 2.0 (session-open spikes are normal).
-    // In recovery mode (3+ losses): tighter at 1.20 — avoid wide-spread entries when in debt.
-    const spreadLimit=rStreak.current.dir==="L"&&rStreak.current.cur>=3?1.20:SPREAD_LIMITS[rInstrument.current]||2.00;
-    if(spread>spreadLimit){setPhase("STANDBY");setStatus(`⏳ Spread ${spread.toFixed(2)} > ${spreadLimit} · waiting`);return;}
+    // Spread gate: XAUUSD Exness Zero normal spread up to 1.60 (pre-London / off-hours).
+    // Session-open spikes (08:00, 13:00) can hit 2.00 — allow those through too.
+    // Only block if spread is genuinely too high to trade profitably.
+    const inRecovery3=rStreak.current.dir==="L"&&rStreak.current.cur>=3;
+    const spreadLimit=inRecovery3?1.40:2.00; // slightly tighter in recovery, never blocks normal spread
+    if(spread>spreadLimit){
+      setPhase("STANDBY");
+      setStatus(`⏳ Spread ${spread.toFixed(2)} > ${spreadLimit}${inRecovery3?" (recovery mode)":""} · waiting for tighter spread`);
+      return;
+    }
 
     // ── MARKET STATE DETECTION ─────────────────────────────────────
     const mState=detectMarketState(newC);
@@ -3234,9 +3246,11 @@ function App(){
     if(inTokyo&&rSessBalAtOpen.current.tokyo===null)rSessBalAtOpen.current.tokyo=rBalance.current;
     if(inLondon&&rSessBalAtOpen.current.london===null)rSessBalAtOpen.current.london=rBalance.current;
     if(inNY&&rSessBalAtOpen.current.ny===null)rSessBalAtOpen.current.ny=rBalance.current;
-    if(!inTokyo)rSessBalAtOpen.current.tokyo=null;
-    if(!inLondon)rSessBalAtOpen.current.london=null;
-    if(!inNY)rSessBalAtOpen.current.ny=null;
+    // Session reset: only null-out a session if we're clearly outside it (>5min buffer)
+    // Prevents boundary candles from resetting the balance reference mid-session
+    if(hour<(0-0.08)||hour>=(3+0.08))rSessBalAtOpen.current.tokyo=null;
+    if(hour<(8-0.08)||hour>=(12+0.08))rSessBalAtOpen.current.london=null;
+    if(hour<(13-0.08)||hour>=(17+0.08))rSessBalAtOpen.current.ny=null;
     const sessKey=inLondon?"london":inNY?"ny":inTokyo?"tokyo":null;
     const sessStart=sessKey?rSessBalAtOpen.current[sessKey]:null;
     const sessLossPct=sessStart?(sessStart-rBalance.current)/Math.max(sessStart,0.01):0;
